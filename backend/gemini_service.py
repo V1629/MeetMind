@@ -44,7 +44,21 @@ class GeminiService:
         try:
             # Upload audio file to Gemini
             print(f"📤 Uploading audio file: {audio_file_path}")
-            audio_file = genai.upload_file(audio_file_path)
+            # NOTE: older/newer versions of google-generativeai may expose
+            # different file upload helpers. Attempt to call the common
+            # helper 'upload_file' if present, otherwise raise a helpful
+            # error describing what to change.
+            if hasattr(genai, 'upload_file'):
+                audio_file = genai.upload_file(audio_file_path)
+            else:
+                # Provide a clear error explaining the mismatch and how to fix
+                raise RuntimeError(
+                    "google.generativeai client does not expose 'upload_file'. "
+                    "This repository expects a client version that provides a file upload helper. "
+                    "Possible fixes: install the matching 'google-generativeai' version, "
+                    "or update this code to use the client's current file upload API (for example, "
+                    "Files.create / genai.File.create or similar). Check your package docs for the correct call."
+                )
 
             # Wait for file to be processed
             while audio_file.state.name == "PROCESSING":

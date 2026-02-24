@@ -7,79 +7,35 @@ const BACKEND_URL = 'http://localhost:8000';
 const CHUNK_DURATION_MS = 60000; // 1 minute chunks
 const SAMPLE_RATE = 16000; // 16kHz for better quality and smaller size
 
-// Recording state
-let mediaRecorder = null;
-let audioChunks = [];
-let recordingStream = null;
+// Recording state (background handles meeting lifecycle and uploads)
 let currentMeetingId = null;
-let chunkInterval = null;
+// Track whether any uploaded chunk produced a transcript
+let meetingHasTranscript = false;
 
 /**
  * Start recording audio from a tab
  */
 async function startRecording(tabId, meetingTitle) {
   try {
-    console.log('🎙️ Starting recording for tab:', tabId);
+    console.log('🎙️ startRecording requested for tab:', tabId);
 
-    // Create a new meeting
+    // Create a new meeting record and store the meeting id.
+    // The popup will perform the actual tab capture and send audio chunks
+    // to the background via the 'uploadChunk' message.
     const meeting = await createMeeting(meetingTitle);
     currentMeetingId = meeting.id;
 
-    // Capture tab audio
-    recordingStream = await chrome.tabCapture.capture({
-      audio: true,
-      video: false
-    });
+  // reset transcript flag for new meeting
+  meetingHasTranscript = false;
 
-    if (!recordingStream) {
-      throw new Error('Failed to capture tab audio');
-    }
-
-    // Create MediaRecorder
-    mediaRecorder = new MediaRecorder(recordingStream, {
-      mimeType: 'audio/webm',
-      audioBitsPerSecond: 128000
-    });
-
-    audioChunks = [];
-
-    // Handle data available
-    mediaRecorder.ondataavailable = (event) => {
-      if (event.data.size > 0) {
-        audioChunks.push(event.data);
-      }
-    };
-
-    // Handle recording stop
-    mediaRecorder.onstop = async () => {
-      console.log('🛑 Recording stopped');
-      if (audioChunks.length > 0) {
-        await processAudioChunk();
-      }
-      await finalizeMeeting();
-    };
-
-    // Start recording
-    mediaRecorder.start();
-
-    // Set up chunk interval (record in 1-minute chunks)
-    chunkInterval = setInterval(async () => {
-      if (mediaRecorder && mediaRecorder.state === 'recording') {
-        mediaRecorder.stop();
-        await processAudioChunk();
-        audioChunks = [];
-        mediaRecorder.start();
-      }
-    }, CHUNK_DURATION_MS);
-
-    // Store recording state
+    // Persist recording state so popup/other pages can read it
     await chrome.storage.local.set({
       isRecording: true,
       meetingId: currentMeetingId,
       meetingTitle: meetingTitle
     });
 
-    console.log('✅ Recording started successfully');
+    console.log('✅ Meeting created, ready for popup to capture audio:', currentMeetingId);
     return { success: true, meetingId: currentMeetingId };
 
   } catch (error) {
@@ -94,26 +50,19 @@ async function startRecording(tabId, meetingTitle) {
 async function stopRecording() {
   try {
     console.log('⏹️ Stopping recording...');
-
-    // Clear interval
-    if (chunkInterval) {
-      clearInterval(chunkInterval);
-      chunkInterval = null;
-    }
-
-    // Stop media recorder
-    if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-      mediaRecorder.stop();
-    }
-
-    // Stop all tracks in the stream
-    if (recordingStream) {
-      recordingStream.getTracks().forEach(track => track.stop());
-      recordingStream = null;
-    }
-
-    // Update storage
+    // Update storage state
     await chrome.storage.local.set({ isRecording: false });
+
+    // Finalize meeting (generate summary) only if we have any transcript
+    if (meetingHasTranscript) {
+      await finalizeMeeting();
+    } else {
+      console.log('ℹ️ No transcript available for meeting, skipping finalization');
+    }
+
+    // Reset meeting state
+    currentMeetingId = null;
+    meetingHasTranscript = false;
 
     console.log('✅ Recording stopped successfully');
     return { success: true };
@@ -127,28 +76,8 @@ async function stopRecording() {
 /**
  * Process and send audio chunk to backend
  */
-async function processAudioChunk() {
-  if (audioChunks.length === 0) {
-    console.log('⚠️ No audio chunks to process');
-    return;
-  }
-
-  try {
-    console.log(`📦 Processing ${audioChunks.length} audio chunks`);
-
-    // Create blob from chunks
-    const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
-
-    // Convert to WAV
-    const wavBlob = await convertToWav(audioBlob);
-
-    // Send to backend
-    await sendAudioToBackend(wavBlob);
-
-  } catch (error) {
-    console.error('❌ Error processing audio chunk:', error);
-  }
-}
+// Note: audio capture now happens in the popup; incoming webm blobs are
+// handled by handleIncomingAudioBlob(webmBlob) which converts and uploads.
 
 /**
  * Convert WebM audio to WAV format
@@ -237,14 +166,47 @@ async function sendAudioToBackend(audioBlob) {
     });
 
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
+      // Try to extract response body for better error messages
+      let text = null;
+      try {
+        text = await response.text();
+      } catch (e) {
+        /* ignore */
+      }
+      throw new Error(`HTTP ${response.status}: ${text || response.statusText}`);
     }
 
     const result = await response.json();
     console.log('✅ Audio chunk sent successfully:', result);
 
+    // If the backend reported the chunk was transcribed, note it so we
+    // don't attempt to finalize an empty meeting.
+    try {
+      if (result && result.chunk_transcribed) {
+        meetingHasTranscript = true;
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    return result;
+
   } catch (error) {
     console.error('❌ Error sending audio to backend:', error);
+    throw error;
+  }
+}
+
+/**
+ * Accept an incoming audio blob from popup (webm) and handle conversion/upload
+ */
+async function handleIncomingAudioBlob(webmBlob) {
+  try {
+    // Convert to WAV in the background script (existing utility functions)
+    const wavBlob = await convertToWav(webmBlob);
+    await sendAudioToBackend(wavBlob);
+  } catch (error) {
+    console.error('❌ Error handling incoming audio blob:', error);
   }
 }
 
@@ -262,7 +224,13 @@ async function createMeeting(title) {
     });
 
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
+      let text = null;
+      try {
+        text = await response.text();
+      } catch (e) {
+        /* ignore */
+      }
+      throw new Error(`HTTP ${response.status}: ${text || response.statusText}`);
     }
 
     const meeting = await response.json();
@@ -291,7 +259,13 @@ async function finalizeMeeting() {
     });
 
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
+      let text = null;
+      try {
+        text = await response.text();
+      } catch (e) {
+        /* ignore */
+      }
+      throw new Error(`HTTP ${response.status}: ${text || response.statusText}`);
     }
 
     const result = await response.json();
@@ -324,6 +298,71 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     chrome.storage.local.get(['isRecording', 'meetingId', 'meetingTitle'], (data) => {
       sendResponse(data);
     });
+    return true;
+  }
+});
+
+// New message handlers: createMeeting (alias), uploadChunk
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (request.action === 'createMeeting') {
+    createMeeting(request.title)
+      .then((meeting) => {
+        currentMeetingId = meeting.id;
+        chrome.storage.local.set({ isRecording: true, meetingId: currentMeetingId, meetingTitle: request.title });
+        sendResponse({ success: true, meeting });
+      })
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+    return true;
+  }
+
+  if (request.action === 'uploadChunk') {
+    // Expect request.audio to be binary data (ArrayBuffer, TypedArray) or a Blob.
+    const audio = request.audio;
+    if (!audio) {
+      sendResponse({ success: false, error: 'No audio provided' });
+      return false;
+    }
+
+
+    // The popup converts WebM -> WAV and sends a WAV ArrayBuffer. Wrap it
+    // into a Blob of type audio/wav and upload directly.
+    let audioBlob = null;
+    try {
+      audioBlob = new Blob([audio], { type: 'audio/wav' });
+    } catch (e) {
+      sendResponse({ success: false, error: 'Invalid audio format' });
+      return false;
+    }
+
+    // Upload the WAV blob to backend
+    sendAudioToBackend(audioBlob)
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+
+    return true;
+  }
+
+  if (request.action === 'uploadFinal') {
+    // Expect a WAV ArrayBuffer from popup
+    const audio = request.audio;
+    if (!audio) {
+      sendResponse({ success: false, error: 'No audio provided' });
+      return false;
+    }
+
+    let wavBlob = null;
+    try {
+      wavBlob = new Blob([audio], { type: 'audio/wav' });
+    } catch (e) {
+      sendResponse({ success: false, error: 'Invalid audio format' });
+      return false;
+    }
+
+    // Upload the WAV blob to backend
+    sendAudioToBackend(wavBlob)
+      .then((result) => sendResponse({ success: true, result }))
+      .catch((err) => sendResponse({ success: false, error: err.message }));
+
     return true;
   }
 });
