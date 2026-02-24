@@ -287,6 +287,24 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true; // Keep channel open for async response
   }
 
+  if (request.action === 'meetingDetected') {
+    try {
+      const title = request.title || '';
+      const url = request.url || '';
+      console.log('📨 Meeting detected from content script:', title, url);
+
+      // Persist meeting info so popup can show it immediately
+      chrome.storage.local.set({ meetingTitle: title, meetingUrl: url }, () => {
+        sendResponse({ success: true });
+      });
+    } catch (err) {
+      console.error('❌ Error handling meetingDetected:', err);
+      sendResponse({ success: false, error: err.message });
+    }
+
+    return true;
+  }
+
   if (request.action === 'stopRecording') {
     stopRecording()
       .then(sendResponse)
